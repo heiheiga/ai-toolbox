@@ -30,8 +30,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git apply --ignore-whitespace --check --verbose patches/dsh-multi-harness.patch
-          git apply --ignore-whitespace patches/dsh-multi-harness.patch
+          cp patches/dsh-multi-harness.patch /tmp/dsh-multi-harness.patch
+          # Ensure trailing LF (REST/MCP file writes can strip EOF newline)
+          if [ -n "$(tail -c1 /tmp/dsh-multi-harness.patch)" ]; then
+            printf '\n' >> /tmp/dsh-multi-harness.patch
+          fi
+          git apply --ignore-whitespace --check --verbose /tmp/dsh-multi-harness.patch
+          git apply --ignore-whitespace /tmp/dsh-multi-harness.patch
           git diff --stat
 
       - name: Install pnpm
