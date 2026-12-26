@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: fork-win-build-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: short
@@ -26,8 +30,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git apply --ignore-whitespace --check --verbose patches/dsh-multi-harness.patch
-          git apply --ignore-whitespace patches/dsh-multi-harness.patch
+          # Normalize trailing blank context line stripped at EOF when pushed via REST API
+          sed 's/@@ -214,11 +214,18 @@/@@ -214,10 +214,17 @@/' patches/dsh-multi-harness.patch > /tmp/dsh-multi-harness.patch
+          git apply --ignore-whitespace --check --verbose /tmp/dsh-multi-harness.patch
+          git apply --ignore-whitespace /tmp/dsh-multi-harness.patch
           git diff --stat
 
       - name: Install pnpm
