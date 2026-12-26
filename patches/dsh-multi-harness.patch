@@ -1,0 +1,491 @@
+diff --git a/tauri/src/coding/mcp/yaml_sync.rs b/tauri/src/coding/mcp/yaml_sync.rs
+--- a/tauri/src/coding/mcp/yaml_sync.rs
++++ b/tauri/src/coding/mcp/yaml_sync.rs
+@@ -149,17 +149,45 @@
+     let mut result = String::with_capacity(text.len());
+     let mut chars = text.char_indices().peekable();
+     let mut quote: Option<char> = None;
++    let mut in_comment = false;
+     while let Some((index, character)) = chars.next() {
++        if in_comment {
++            result.push(character);
++            if character == '\n' {
++                in_comment = false;
++            }
++            continue;
++        }
+         if let Some(active) = quote {
+             result.push(character);
+             if character == '\\' && active == '"' {
+                 if let Some((_, escaped)) = chars.next() {
+                     result.push(escaped);
+                 }
++            } else if character == '\'' && active == '\'' {
++                if chars.peek().is_some_and(|(_, next)| *next == '\'') {
++                    if let Some((_, escaped)) = chars.next() {
++                        result.push(escaped);
++                    }
++                } else {
++                    quote = None;
++                }
+             } else if character == active {
+                 quote = None;
+             }
+             continue;
++        }
++        if character == '#' {
++            let comment_boundary = index == 0
++                || text[..index]
++                    .chars()
++                    .next_back()
++                    .is_some_and(char::is_whitespace);
++            if comment_boundary {
++                in_comment = true;
++                result.push(character);
++                continue;
++            }
+         }
+         if character == '"' || character == '\'' {
+             quote = Some(character);
+@@ -392,4 +420,21 @@
+         let raw = "model:\n  default: x\n";
+         assert_eq!(deduplicate_top_level_keys(raw), raw);
+     }
+-}
++
++    #[test]
++    fn rewrite_unquoted_tag_ignores_comment_apostrophes() {
++        let raw = "# don't break the next tag\n- id: web\n  config:\n    port: !!js ctx.port\n";
++        let rewritten = rewrite_unquoted_tag(raw, "!!js", "!js");
++        assert!(rewritten.contains("port: !js ctx.port"));
++        let restored = rewrite_unquoted_tag(&rewritten, "!js", "!!js");
++        assert_eq!(restored, raw);
++    }
++
++    #[test]
++    fn rewrite_unquoted_tag_keeps_quoted_literals_and_escaped_quotes() {
++        let raw = "msg: 'it''s !!js literal'\nreal: !!js foo\n";
++        let rewritten = rewrite_unquoted_tag(raw, "!!js", "!js");
++        assert!(rewritten.contains("msg: 'it''s !!js literal'"));
++        assert!(rewritten.contains("real: !js foo"));
++    }
++}
+diff --git a/tauri/src/coding/mcp/cordis_patch.rs b/tauri/src/coding/mcp/cordis_patch.rs
+--- a/tauri/src/coding/mcp/cordis_patch.rs
++++ b/tauri/src/coding/mcp/cordis_patch.rs
+@@ -140,7 +140,81 @@
+         }
+     }
+ 
++    if let Some(timeout_ms) = resolve_cordis_timeout_ms(server) {
++        config.insert("toolCallTimeoutMs".to_string(), json!(timeout_ms));
++    }
++
+     Ok(Value::Object(config))
++}
++
++/// Resolve DSH's millisecond `toolCallTimeoutMs` from explicit config fields.
++/// Priority: `server_config.toolCallTimeoutMs` -> `McpServer.timeout` (ms) ->
++/// `server_config.tool_timeout_sec` (s -> ms).
++fn resolve_cordis_timeout_ms(server: &McpServer) -> Option<i64> {
++    let obj = server.server_config.as_object();
++    if let Some(ms) = obj
++        .and_then(|o| o.get("toolCallTimeoutMs"))
++        .and_then(Value::as_i64)
++        .filter(|&v| v > 0)
++    {
++        return Some(ms);
++    }
++    if let Some(ms) = server.timeout.filter(|&v| v > 0) {
++        return Some(ms);
++    }
++    if let Some(sec) = obj
++        .and_then(|o| o.get("tool_timeout_sec"))
++        .and_then(Value::as_f64)
++        .filter(|&v| v.is_finite() && v > 0.0)
++    {
++        let ms = (sec * 1000.0).round() as i64;
++        if ms > 0 {
++            return Some(ms);
++        }
++    }
++    None
++}
++
++/// Merge updated MCP fields into an existing Cordis patch entry while keeping
++/// its `id`, `disabled`, unknown top-level fields, and unmodeled `config` keys
++/// (such as an existing `toolCallTimeoutMs` when the central record has none).
++fn merge_cordis_entry(existing: &Value, server_name: &str, new_config: &Value) -> Value {
++    let mut updated = existing.clone();
++    let Some(obj) = updated.as_object_mut() else {
++        return json!({
++            "id": format!("mcp-{server_name}"),
++            "name": DSH_MCP_PACKAGE,
++            "config": new_config,
++        });
++    };
++
++    obj.entry("id".to_string())
++        .or_insert_with(|| json!(format!("mcp-{server_name}")));
++    obj.insert("name".to_string(), json!(DSH_MCP_PACKAGE));
++
++    let mut merged_config = obj
++        .get("config")
++        .and_then(Value::as_object)
++        .cloned()
++        .unwrap_or_default();
++    for modeled_key in [
++        "serverName",
++        "transport",
++        "command",
++        "args",
++        "env",
++        "url",
++        "headers",
++    ] {
++        merged_config.remove(modeled_key);
++    }
++    if let Some(new_obj) = new_config.as_object() {
++        for (k, v) in new_obj {
++            merged_config.insert(k.clone(), v.clone());
++        }
++    }
++    obj.insert("config".to_string(), Value::Object(merged_config));
++    updated
+ }
+ 
+ /// Check whether a plugin entry is a dsh-mcp-client with the given serverName.
+@@ -191,18 +265,9 @@
+         if let Some(insert_list) = op.get_mut("insert").and_then(|v| v.as_array_mut()) {
+             for entry in insert_list.iter_mut() {
+                 if is_dsh_mcp_entry(entry, &server.name) {
+-                    // Update config in place; preserve id if present.
+-                    // Update ALL matching entries (duplicates should not exist,
+-                    // but if they do, keep them consistent — matches remove behavior).
+-                    if let Some(existing_id) = entry.get("id").cloned() {
+-                        let mut updated_entry = new_entry.clone();
+-                        if let Some(updated_obj) = updated_entry.as_object_mut() {
+-                            updated_obj.insert("id".to_string(), existing_id);
+-                        }
+-                        *entry = updated_entry;
+-                    } else {
+-                        *entry = new_entry.clone();
+-                    }
++                    // Merge in place so custom `id`, `disabled`, and unmodeled
++                    // fields (including an existing `toolCallTimeoutMs`) survive.
++                    *entry = merge_cordis_entry(entry, &server.name, &new_config);
+                     found = true;
+                 }
+             }
+@@ -298,6 +363,10 @@
+     config: &Value,
+     now: i64,
+ ) -> Option<McpServer> {
++    let timeout = config
++        .get("toolCallTimeoutMs")
++        .and_then(Value::as_i64)
++        .filter(|&v| v > 0);
+     match transport {
+         Some("stdio") | None => {
+             // stdio: command/args/env
+@@ -332,7 +401,7 @@
+                 user_group: None,
+                 user_note: None,
+                 tags: vec![],
+-                timeout: None,
++                timeout,
+                 sort_index: 0,
+                 management_enabled: true,
+                 disabled_previous_tools: Vec::new(),
+@@ -368,7 +437,7 @@
+                 user_group: None,
+                 user_note: None,
+                 tags: vec![],
+-                timeout: None,
++                timeout,
+                 sort_index: 0,
+                 management_enabled: true,
+                 disabled_previous_tools: Vec::new(),
+@@ -1052,4 +1121,82 @@
+ 
+         std::fs::remove_dir_all(&dir).ok();
+     }
+-}
++
++    #[test]
++    fn test_sync_preserves_custom_id_disabled_and_timeout_and_js_comment() {
++        let dir =
++            std::env::temp_dir().join(format!("cordis_test_{}", uuid::Uuid::new_v4().simple()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let path = dir.join("cordis.patch.yml");
++        let initial = concat!(
++            "# don't break !!js rewriting\n",
++            "- insert:\n",
++            "    - id: custom-mem-id\n",
++            "      name: '@deepseek-ai/dsh-mcp-client'\n",
++            "      disabled: true\n",
++            "      extraMeta: keep\n",
++            "      config:\n",
++            "        serverName: memory\n",
++            "        transport: stdio\n",
++            "        command: node\n",
++            "        env:\n",
++            "          OLD_VAR: gone\n",
++            "        toolCallTimeoutMs: 300000\n",
++            "        customOpt: stay\n",
++            "- id: web\n",
++            "  config:\n",
++            "    port: !!js ctx.webStartup.port ?? 3080\n",
++        );
++        atomic_write_bytes(&path, initial.as_bytes()).unwrap();
++
++        let server = make_stdio_server("memory", "npx", &["-y", "@mcp/memory"]);
++        sync_server_to_cordis(&path, &server).unwrap();
++
++        let array = read_cordis_array(&path).unwrap();
++        let entry = &array[0]["insert"][0];
++        assert_eq!(entry["id"], "custom-mem-id");
++        assert_eq!(entry["disabled"], true);
++        assert_eq!(entry["extraMeta"], "keep");
++        assert_eq!(entry["config"]["command"], "npx");
++        assert!(entry["config"].get("env").is_none(), "removed env must clear");
++        assert_eq!(entry["config"]["toolCallTimeoutMs"], 300000);
++        assert_eq!(entry["config"]["customOpt"], "stay");
++
++        let raw = std::fs::read_to_string(&path).unwrap();
++        assert!(raw.contains("!!js ctx.webStartup.port ?? 3080"));
++
++        std::fs::remove_dir_all(&dir).ok();
++    }
++
++    #[test]
++    fn test_timeout_ms_round_trips_via_server_timeout() {
++        let dir =
++            std::env::temp_dir().join(format!("cordis_test_{}", uuid::Uuid::new_v4().simple()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let path = dir.join("cordis.patch.yml");
++
++        let mut server = make_stdio_server("grok-search", "uvx", &["grok-search"]);
++        server.timeout = Some(120000);
++        sync_server_to_cordis(&path, &server).unwrap();
++
++        let array = read_cordis_array(&path).unwrap();
++        assert_eq!(array[0]["insert"][0]["config"]["toolCallTimeoutMs"], 120000);
++
++        let imported = import_servers_from_cordis(&path).unwrap();
++        assert_eq!(imported.len(), 1);
++        assert_eq!(imported[0].timeout, Some(120000));
++
++        // Transport switch cleans up stale stdio keys
++        let mut http = make_http_server("grok-search", "https://example.com/mcp");
++        http.timeout = Some(60000);
++        sync_server_to_cordis(&path, &http).unwrap();
++        let array2 = read_cordis_array(&path).unwrap();
++        let cfg = &array2[0]["insert"][0]["config"];
++        assert_eq!(cfg["transport"], "streamable-http");
++        assert_eq!(cfg["toolCallTimeoutMs"], 60000);
++        assert!(cfg.get("command").is_none());
++        assert!(cfg.get("args").is_none());
++
++        std::fs::remove_dir_all(&dir).ok();
++    }
++}
+diff --git a/tauri/src/coding/mcp/config_sync.rs b/tauri/src/coding/mcp/config_sync.rs
+--- a/tauri/src/coding/mcp/config_sync.rs
++++ b/tauri/src/coding/mcp/config_sync.rs
+@@ -285,15 +285,9 @@
+                 tool.key
+             )),
+         },
+-        "cordis" => match tool.key.as_str() {
+-            "dsh" => {
+-                let wrapped = wrap_server_for_target(server, should_wrap_cmd);
+-                super::cordis_patch::sync_server_to_cordis(config_path, &wrapped)
+-            }
+-            _ => Err(format!(
+-                "cordis format only supported for dsh, got tool {}",
+-                tool.key
+-            )),
++        "cordis" => {
++            let wrapped = wrap_server_for_target(server, should_wrap_cmd);
++            super::cordis_patch::sync_server_to_cordis(config_path, &wrapped)
+         },
+         _ => Err(format!("Unsupported config format: {}", format)),
+     }
+@@ -374,10 +368,7 @@
+             "hermes" => super::hermes_mcp::remove_server_from_hermes(config_path, server_name),
+             _ => Ok(()),
+         },
+-        "cordis" => match tool.key.as_str() {
+-            "dsh" => super::cordis_patch::remove_server_from_cordis(config_path, server_name),
+-            _ => Ok(()),
+-        },
++        "cordis" => super::cordis_patch::remove_server_from_cordis(config_path, server_name),
+         _ => Err(format!("Unsupported config format: {}", format)),
+     }
+ }
+@@ -1419,10 +1410,7 @@
+             "hermes" => super::hermes_mcp::import_servers_from_hermes(config_path),
+             _ => Ok(vec![]),
+         },
+-        "cordis" => match tool.key.as_str() {
+-            "dsh" => super::cordis_patch::import_servers_from_cordis(config_path),
+-            _ => Ok(vec![]),
+-        },
++        "cordis" => super::cordis_patch::import_servers_from_cordis(config_path),
+         _ => Err(format!("Unsupported config format: {}", format)),
+     }
+ }
+diff --git a/tauri/src/coding/tools/custom_store.rs b/tauri/src/coding/tools/custom_store.rs
+--- a/tauri/src/coding/tools/custom_store.rs
++++ b/tauri/src/coding/tools/custom_store.rs
+@@ -105,14 +105,15 @@
+     Ok(tools
+         .into_iter()
+         .filter(|t| {
+-            if let (Some(ref path), Some(_format), Some(_field)) =
+-                (&t.mcp_config_path, &t.mcp_config_format, &t.mcp_field)
+-            {
+-                // Skip if the path is a root directory (home or appdata)
+-                !super::path_utils::is_root_directory(path)
+-            } else {
+-                false
+-            }
++            let Some(ref path) = t.mcp_config_path else {
++                return false;
++            };
++            let Some(ref format) = t.mcp_config_format else {
++                return false;
++            };
++            let field_ok = t.mcp_field.is_some() || format == "cordis";
++            // Skip if the path is a root directory (home or appdata)
++            field_ok && !super::path_utils::is_root_directory(path)
+         })
+         .collect())
+ }
+diff --git a/tauri/src/coding/tools/detection.rs b/tauri/src/coding/tools/detection.rs
+--- a/tauri/src/coding/tools/detection.rs
++++ b/tauri/src/coding/tools/detection.rs
+@@ -179,9 +179,11 @@
+         // Without this branch, MCP sync would ignore a user-customized config dir.
+         "hermes" => crate::coding::hermes::commands::get_hermes_root_path_info_from_db(db)
+             .ok()
++            .filter(|info| !info.path.trim().is_empty())
+             .map(|info| PathBuf::from(info.path).join("config.yaml")),
+         "dsh" => crate::coding::dsh::commands::get_dsh_root_path_info_from_db(db)
+             .ok()
++            .filter(|info| !info.path.trim().is_empty())
+             .map(|info| PathBuf::from(info.path).join("cordis.patch.yml")),
+         _ => None,
+     }
+@@ -220,6 +222,7 @@
+     match tool.key.as_str() {
+         "hermes" => crate::coding::hermes::commands::get_hermes_root_path_info_from_db(db)
+             .ok()
++            .filter(|info| !info.path.trim().is_empty())
+             .map(|info| PathBuf::from(info.path).join("skills")),
+         _ => None,
+     }
+diff --git a/tauri/src/coding/mcp/commands.rs b/tauri/src/coding/mcp/commands.rs
+--- a/tauri/src/coding/mcp/commands.rs
++++ b/tauri/src/coding/mcp/commands.rs
+@@ -1872,14 +1872,24 @@
+     }
+ 
+     // Validate mcp_format
+-    if mcp_format != "json" && mcp_format != "toml" && mcp_format != "jsonc" {
+-        return Err("MCP config format must be 'json', 'jsonc' or 'toml'".to_string());
++    if mcp_format != "json"
++        && mcp_format != "toml"
++        && mcp_format != "jsonc"
++        && mcp_format != "cordis"
++    {
++        return Err("MCP config format must be 'json', 'jsonc', 'toml' or 'cordis'".to_string());
+     }
+ 
+     // Check for duplicate with built-in tools
+     if crate::coding::tools::builtin::builtin_tool_by_key(&key).is_some() {
+         return Err(format!("Key '{}' conflicts with a built-in tool", key));
+     }
++
++    let mcp_field_opt = if mcp_format == "cordis" && mcp_field_name.is_empty() {
++        None
++    } else {
++        Some(mcp_field_name)
++    };
+ 
+     custom_store::save_custom_tool_mcp_fields(
+         &state,
+@@ -1888,7 +1898,7 @@
+         detect_dir,
+         Some(mcp_path),
+         Some(mcp_format),
+-        Some(mcp_field_name),
++        mcp_field_opt,
+         now_ms(),
+         icon_url,
+     )
+diff --git a/tauri/src/control_api/redact.rs b/tauri/src/control_api/redact.rs
+--- a/tauri/src/control_api/redact.rs
++++ b/tauri/src/control_api/redact.rs
+@@ -82,6 +82,21 @@
+     key == "key" && is_declarative_option_object(object)
+ }
+ 
++/// RuntimeToolDto entries identify a tool by slug `key` (e.g.
++/// `cockpit_antigravity1`, 20 chars), which would otherwise hit the `*key`
++/// length heuristic and get masked as `***`.
++fn is_runtime_tool_dto_object(object: &Map<String, Value>) -> bool {
++    let Some(key) = object.get("key").and_then(Value::as_str) else {
++        return false;
++    };
++    if !DECLARATIVE_OPTION_KEY_RE.is_match(key) {
++        return false;
++    }
++    object.get("display_name").is_some_and(Value::is_string)
++        && object.get("supports_mcp").is_some_and(Value::is_boolean)
++        && object.get("supports_skills").is_some_and(Value::is_boolean)
++}
++
+ /// Masks secret-looking values inside a JSON tree in place.
+ pub fn redact_value(value: &mut Value) {
+     match value {
+@@ -102,9 +117,10 @@
+ 
+ fn redact_object(object: &mut Map<String, Value>) {
+     let declare_option_object = is_declarative_option_object(object);
++    let runtime_tool_dto_object = is_runtime_tool_dto_object(object);
+     for (key, value) in object.iter_mut() {
+-        if declare_option_object && key == "key" {
+-            // `options[].key` is a declarative slug, not a credential.
++        if (declare_option_object || runtime_tool_dto_object) && key == "key" {
++            // `options[].key` and `RuntimeToolDto.key` are slugs, not credentials.
+             continue;
+         }
+         if is_secret_key(key, value) {
+diff --git a/tauri/src/coding/dsh/commands.rs b/tauri/src/coding/dsh/commands.rs
+--- a/tauri/src/coding/dsh/commands.rs
++++ b/tauri/src/coding/dsh/commands.rs
+@@ -214,11 +214,18 @@
+ }
+ 
+ async fn resolve_config_layer_from_db(db: &SqliteDbState) -> Result<DshConfigLayer, String> {
+-    let root_dir = get_dsh_root_dir_from_db_async(db).await?;
+-    let configured = get_dsh_settings_config_record(db)
+-        .ok()
+-        .flatten()
+-        .and_then(|record| record.profile);
++    let record = get_dsh_settings_config_record(db)?;
++    let root_dir = record
++        .as_ref()
++        .and_then(|r| r.config_dir.as_deref())
++        .map(str::trim)
++        .filter(|path| !path.is_empty())
++        .map(PathBuf::from)
++        .unwrap_or_else(|| resolve_dsh_path_without_db().0);
++    if root_dir.as_os_str().is_empty() {
++        return Err("Failed to resolve dsh config directory".to_string());
++    }
++    let configured = record.and_then(|r| r.profile);
+     Ok(resolve_config_layer(&root_dir, configured.as_deref()))
+ }

@@ -1,0 +1,81 @@
+name: Fork Windows Build (DSH Fixes)
+
+on:
+  push:
+    branches:
+      - fix/dsh-multi-harness
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: short
+
+jobs:
+  build-windows:
+    name: Test & Build Windows NSIS (DSH Fixes)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Apply DSH multi-harness patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git apply --ignore-whitespace --check --verbose patches/dsh-multi-harness.patch
+          git apply --ignore-whitespace patches/dsh-multi-harness.patch
+          git diff --stat
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run targeted Rust unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path tauri/Cargo.toml --lib yaml_sync
+          cargo test --manifest-path tauri/Cargo.toml --lib cordis_patch
+          cargo test --manifest-path tauri/Cargo.toml --lib custom_store
+          cargo test --manifest-path tauri/Cargo.toml --lib redact
+
+      - name: Build aitoolbox CLI sidecar
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --manifest-path cli/Cargo.toml --target x86_64-pc-windows-msvc
+          mkdir -p tauri/binaries
+          cp cli/target/x86_64-pc-windows-msvc/release/aitoolbox.exe \
+             tauri/binaries/aitoolbox-x86_64-pc-windows-msvc.exe
+          printf '{"bundle":{"createUpdaterArtifacts":false,"externalBin":["binaries/aitoolbox"]}}\n' > tauri/tauri.cli-bundle.json
+          CONFIG_PATH="$(node -e "process.stdout.write(process.cwd().split(String.fromCharCode(92)).join('/') + '/tauri/tauri.cli-bundle.json')")"
+          echo "TAURI_CLI_BUNDLE_CONFIG=$CONFIG_PATH" >> "$GITHUB_ENV"
+
+      - name: Build Windows NSIS installer
+        shell: bash
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: |
+          set -euo pipefail
+          pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis --config "${{ env.TAURI_CLI_BUNDLE_CONFIG }}"
+
+      - name: Upload Windows NSIS installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-toolbox-windows-dsh-fixed
+          path: tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+          if-no-files-found: error
