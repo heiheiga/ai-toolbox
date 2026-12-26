@@ -30,10 +30,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Normalize trailing blank context line stripped at EOF when pushed via REST API
-          sed 's/@@ -214,11 +214,18 @@/@@ -214,10 +214,17 @@/' patches/dsh-multi-harness.patch > /tmp/dsh-multi-harness.patch
-          git apply --ignore-whitespace --check --verbose /tmp/dsh-multi-harness.patch
-          git apply --ignore-whitespace /tmp/dsh-multi-harness.patch
+          git apply --ignore-whitespace --check --verbose patches/dsh-multi-harness.patch
+          git apply --ignore-whitespace patches/dsh-multi-harness.patch
           git diff --stat
 
       - name: Install pnpm
@@ -47,17 +45,28 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Build frontend dist before cargo test
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: pnpm run build
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
       - name: Run targeted Rust unit tests
         shell: bash
         run: |
-          set -euo pipefail
-          cargo test --manifest-path tauri/Cargo.toml --lib yaml_sync
-          cargo test --manifest-path tauri/Cargo.toml --lib cordis_patch
-          cargo test --manifest-path tauri/Cargo.toml --lib custom_store
-          cargo test --manifest-path tauri/Cargo.toml --lib redact
+          set -o pipefail
+          LOG="/tmp/cargo-test.log"
+          : > "$LOG"
+          for filt in yaml_sync cordis_patch custom_store list_tools_preserves_long_tool_slug sync_failures_map_to_500; do
+            echo "=== cargo test --lib $filt ===" | tee -a "$LOG"
+            if ! cargo test --manifest-path tauri/Cargo.toml --lib "$filt" 2>&1 | tee -a "$LOG"; then
+              MSG=$(grep -E "error\[E|error:|FAILED|panicked at" "$LOG" | tail -n 10 | tr '\r\n' ' ' | cut -c1-800)
+              echo "::error title=cargo test failed ($filt)::${MSG:-See job log}"
+              exit 1
+            fi
+          done
 
       - name: Build aitoolbox CLI sidecar
         shell: bash
